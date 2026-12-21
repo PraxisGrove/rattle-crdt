@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-crdt: Hybrid Logical Clocks (HLC), Vector Clocks, and convergent state-based CRDTs."""
+
+module(
+    name = "rattle_crdt",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

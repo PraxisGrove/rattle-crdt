@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use Bool, leb, ℕ
+
+-- Valid HLC logical counter bound invariant: logical <= 4294967295.
+abbrev pub valid_hlc_logical : ℕ → Bool
+valid_hlc_logical logical = leb logical 4294967295

@@ -1,0 +1,557 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-crdt`: Hybrid Logical Clocks (`HlcClock`), `VectorClock` causal ordering,
+//! and convergent state-based CRDTs (`GCounter`, `PNCounter`, `LWWRegister`, `LWWMap`, `ORSet`).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrdtError {
+    ClockDriftExceeded {
+        physical_ms: u64,
+        remote_ms: u64,
+        max_drift_ms: u64,
+    },
+    LogicalCounterOverflow,
+}
+
+// ---------------------------------------------------------------------------
+// 1. Hybrid Logical Clock (`HlcTimestamp`, `HlcClock`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HlcTimestamp {
+    pub wall_ms: u64,
+    pub logical: u32,
+    pub node_id: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct HlcClock {
+    node_id: u64,
+    last_wall_ms: u64,
+    last_logical: u32,
+    max_drift_ms: u64,
+}
+
+impl HlcClock {
+    pub fn new(node_id: u64, max_drift_ms: u64) -> HlcClock {
+        HlcClock {
+            node_id,
+            last_wall_ms: 0,
+            last_logical: 0,
+            max_drift_ms,
+        }
+    }
+
+    pub fn node_id(&self) -> u64 {
+        self.node_id
+    }
+
+    pub fn now(&mut self, physical_ms: u64) -> Result<HlcTimestamp, CrdtError> {
+        if physical_ms > self.last_wall_ms {
+            self.last_wall_ms = physical_ms;
+            self.last_logical = 0;
+        } else {
+            self.last_logical = self
+                .last_logical
+                .checked_add(1)
+                .ok_or(CrdtError::LogicalCounterOverflow)?;
+        }
+        Ok(HlcTimestamp {
+            wall_ms: self.last_wall_ms,
+            logical: self.last_logical,
+            node_id: self.node_id,
+        })
+    }
+
+    pub fn receive(
+        &mut self,
+        physical_ms: u64,
+        remote: HlcTimestamp,
+    ) -> Result<HlcTimestamp, CrdtError> {
+        if self.max_drift_ms > 0 && remote.wall_ms > physical_ms.saturating_add(self.max_drift_ms) {
+            return Err(CrdtError::ClockDriftExceeded {
+                physical_ms,
+                remote_ms: remote.wall_ms,
+                max_drift_ms: self.max_drift_ms,
+            });
+        }
+
+        let prev_wall = self.last_wall_ms;
+        let max_wall = physical_ms.max(prev_wall).max(remote.wall_ms);
+
+        if max_wall == prev_wall && max_wall == remote.wall_ms {
+            self.last_logical = self
+                .last_logical
+                .max(remote.logical)
+                .checked_add(1)
+                .ok_or(CrdtError::LogicalCounterOverflow)?;
+        } else if max_wall == prev_wall {
+            self.last_logical = self
+                .last_logical
+                .checked_add(1)
+                .ok_or(CrdtError::LogicalCounterOverflow)?;
+        } else if max_wall == remote.wall_ms {
+            self.last_logical = remote
+                .logical
+                .checked_add(1)
+                .ok_or(CrdtError::LogicalCounterOverflow)?;
+        } else {
+            self.last_logical = 0;
+        }
+        self.last_wall_ms = max_wall;
+
+        Ok(HlcTimestamp {
+            wall_ms: self.last_wall_ms,
+            logical: self.last_logical,
+            node_id: self.node_id,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Vector Clock (`VectorClock`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CausalOrder {
+    Equal,
+    Before,
+    After,
+    Concurrent,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VectorClock {
+    versions: BTreeMap<u64, u64>,
+}
+
+impl VectorClock {
+    pub fn new() -> VectorClock {
+        VectorClock {
+            versions: BTreeMap::new(),
+        }
+    }
+
+    pub fn increment(&mut self, node_id: u64) -> u64 {
+        let entry = self.versions.entry(node_id).or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    pub fn get(&self, node_id: u64) -> u64 {
+        self.versions.get(&node_id).copied().unwrap_or(0)
+    }
+
+    pub fn merge(&mut self, other: &VectorClock) {
+        for (&node, &ver) in &other.versions {
+            let cur = self.versions.entry(node).or_insert(0);
+            if ver > *cur {
+                *cur = ver;
+            }
+        }
+    }
+
+    pub fn causal_cmp(&self, other: &VectorClock) -> CausalOrder {
+        let mut less = false;
+        let mut greater = false;
+        for (&k, &va) in &self.versions {
+            let vb = other.get(k);
+            if va < vb {
+                less = true;
+            } else if va > vb {
+                greater = true;
+            }
+        }
+        for (&k, &vb) in &other.versions {
+            if !self.versions.contains_key(&k) && vb > 0 {
+                less = true;
+            }
+        }
+        match (less, greater) {
+            (false, false) => CausalOrder::Equal,
+            (true, false) => CausalOrder::Before,
+            (false, true) => CausalOrder::After,
+            (true, true) => CausalOrder::Concurrent,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `GCounter` and `PNCounter`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GCounter {
+    slots: BTreeMap<u64, u64>,
+}
+
+impl GCounter {
+    pub fn new() -> GCounter {
+        GCounter {
+            slots: BTreeMap::new(),
+        }
+    }
+
+    pub fn increment(&mut self, node_id: u64, delta: u64) {
+        let e = self.slots.entry(node_id).or_insert(0);
+        *e = e.saturating_add(delta);
+    }
+
+    pub fn value(&self) -> u128 {
+        self.slots.values().map(|&v| v as u128).sum()
+    }
+
+    pub fn merge(&mut self, other: &GCounter) {
+        for (&node, &v) in &other.slots {
+            let cur = self.slots.entry(node).or_insert(0);
+            if v > *cur {
+                *cur = v;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PNCounter {
+    pos: GCounter,
+    neg: GCounter,
+}
+
+impl PNCounter {
+    pub fn new() -> PNCounter {
+        PNCounter {
+            pos: GCounter::new(),
+            neg: GCounter::new(),
+        }
+    }
+
+    pub fn increment(&mut self, node_id: u64, delta: u64) {
+        self.pos.increment(node_id, delta);
+    }
+
+    pub fn decrement(&mut self, node_id: u64, delta: u64) {
+        self.neg.increment(node_id, delta);
+    }
+
+    pub fn value(&self) -> i128 {
+        (self.pos.value() as i128) - (self.neg.value() as i128)
+    }
+
+    pub fn merge(&mut self, other: &PNCounter) {
+        self.pos.merge(&other.pos);
+        self.neg.merge(&other.neg);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `LWWRegister<T>` & `LWWMap<K, V>`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LWWRegister<T: Clone> {
+    value: T,
+    timestamp: HlcTimestamp,
+}
+
+impl<T: Clone> LWWRegister<T> {
+    pub fn new(initial: T, timestamp: HlcTimestamp) -> LWWRegister<T> {
+        LWWRegister {
+            value: initial,
+            timestamp,
+        }
+    }
+
+    pub fn get(&self) -> &T {
+        &self.value
+    }
+
+    pub fn timestamp(&self) -> HlcTimestamp {
+        self.timestamp
+    }
+
+    pub fn set(&mut self, value: T, timestamp: HlcTimestamp) -> bool {
+        if timestamp >= self.timestamp {
+            self.value = value;
+            self.timestamp = timestamp;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn merge(&mut self, other: &LWWRegister<T>) {
+        if other.timestamp > self.timestamp {
+            self.value = other.value.clone();
+            self.timestamp = other.timestamp;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LwwEntry<V: Clone> {
+    value: Option<V>,
+    ts: HlcTimestamp,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LWWMap<K: Ord + Clone, V: Clone> {
+    entries: BTreeMap<K, LwwEntry<V>>,
+}
+
+impl<K: Ord + Clone, V: Clone> LWWMap<K, V> {
+    pub fn new() -> LWWMap<K, V> {
+        LWWMap {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    pub fn insert(&mut self, key: K, value: V, ts: HlcTimestamp) {
+        match self.entries.get_mut(&key) {
+            Some(cur) => {
+                if ts >= cur.ts {
+                    cur.value = Some(value);
+                    cur.ts = ts;
+                }
+            }
+            None => {
+                self.entries.insert(
+                    key,
+                    LwwEntry {
+                        value: Some(value),
+                        ts,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn remove(&mut self, key: K, ts: HlcTimestamp) {
+        match self.entries.get_mut(&key) {
+            Some(cur) => {
+                if ts >= cur.ts {
+                    cur.value = None;
+                    cur.ts = ts;
+                }
+            }
+            None => {
+                self.entries.insert(key, LwwEntry { value: None, ts });
+            }
+        }
+    }
+
+    pub fn get(&self, key: &K) -> Option<&V> {
+        self.entries.get(key).and_then(|e| e.value.as_ref())
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.values().filter(|e| e.value.is_some()).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn merge(&mut self, other: &LWWMap<K, V>) {
+        for (k, oe) in &other.entries {
+            match self.entries.get_mut(k) {
+                Some(ce) => {
+                    if oe.ts > ce.ts {
+                        *ce = oe.clone();
+                    }
+                }
+                None => {
+                    self.entries.insert(k.clone(), oe.clone());
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Observed-Remove Set (`ORSet<T>`, Add-Wins Semantics)
+// ---------------------------------------------------------------------------
+
+pub type Dot = (u64, u64);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ORSet<T: Ord + Clone> {
+    elements: BTreeMap<T, BTreeSet<Dot>>,
+    tombstones: BTreeSet<Dot>,
+    next_seq_by_node: BTreeMap<u64, u64>,
+}
+
+impl<T: Ord + Clone> ORSet<T> {
+    pub fn new() -> ORSet<T> {
+        ORSet {
+            elements: BTreeMap::new(),
+            tombstones: BTreeSet::new(),
+            next_seq_by_node: BTreeMap::new(),
+        }
+    }
+
+    pub fn add(&mut self, node_id: u64, item: T) -> Dot {
+        let seq_entry = self.next_seq_by_node.entry(node_id).or_insert(0);
+        *seq_entry += 1;
+        let dot = (node_id, *seq_entry);
+        self.elements.entry(item).or_default().insert(dot);
+        dot
+    }
+
+    pub fn remove(&mut self, item: &T) -> bool {
+        if let Some(dots) = self.elements.remove(item) {
+            for d in dots {
+                self.tombstones.insert(d);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn contains(&self, item: &T) -> bool {
+        self.elements
+            .get(item)
+            .is_some_and(|dots| !dots.is_empty())
+    }
+
+    pub fn iter_elements(&self) -> Vec<T> {
+        self.elements
+            .iter()
+            .filter(|(_, dots)| !dots.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    pub fn merge(&mut self, other: &ORSet<T>) {
+        for (&node, &seq) in &other.next_seq_by_node {
+            let cur = self.next_seq_by_node.entry(node).or_insert(0);
+            if seq > *cur {
+                *cur = seq;
+            }
+        }
+        for &t in &other.tombstones {
+            self.tombstones.insert(t);
+        }
+        for (item, other_dots) in &other.elements {
+            let dst = self.elements.entry(item.clone()).or_default();
+            for &d in other_dots {
+                if !self.tombstones.contains(&d) {
+                    dst.insert(d);
+                }
+            }
+        }
+        // Purge any locally held dots that were tombstoned by `other`
+        let tombs = self.tombstones.clone();
+        for dots in self.elements.values_mut() {
+            for t in &tombs {
+                dots.remove(t);
+            }
+        }
+        self.elements.retain(|_, dots| !dots.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::string::String;
+
+    #[test]
+    fn hlc_monotonicity_drift_guard_and_vector_clock_concurrency() {
+        let mut c1 = HlcClock::new(1, 500);
+        let mut c2 = HlcClock::new(2, 500);
+
+        let t1 = c1.now(1000).unwrap();
+        let t2 = c1.now(1000).unwrap(); // same physical ms -> logical increments
+        assert!(t2 > t1);
+        assert_eq!(t2.logical, 1);
+
+        let t3 = c2.receive(995, t2).unwrap(); // lagging wall clock catches up causally!
+        assert!(t3 > t2);
+        assert_eq!(t3.wall_ms, 1000);
+        assert_eq!(t3.logical, 2);
+
+        // Excessive future drift rejected
+        let rogue = HlcTimestamp {
+            wall_ms: 5000,
+            logical: 0,
+            node_id: 9,
+        };
+        assert!(matches!(
+            c2.receive(1000, rogue),
+            Err(CrdtError::ClockDriftExceeded { .. })
+        ));
+
+        let mut vc_a = VectorClock::new();
+        let mut vc_b = VectorClock::new();
+        vc_a.increment(1);
+        vc_b.increment(2);
+        assert_eq!(vc_a.causal_cmp(&vc_b), CausalOrder::Concurrent);
+        vc_a.merge(&vc_b);
+        assert_eq!(vc_b.causal_cmp(&vc_a), CausalOrder::Before);
+    }
+
+    #[test]
+    fn pncounter_lwwmap_and_orset_semilattice_laws() {
+        // 1. PNCounter commutativity & idempotency
+        let mut a = PNCounter::new();
+        let mut b = PNCounter::new();
+        a.increment(1, 500);
+        a.decrement(1, 120);
+        b.increment(2, 300);
+        b.decrement(2, 50);
+
+        let mut ab = a.clone();
+        ab.merge(&b);
+        ab.merge(&b); // idempotent!
+        let mut ba = b.clone();
+        ba.merge(&a);
+        assert_eq!(ab, ba);
+        assert_eq!(ab.value(), 630);
+
+        // 2. ORSet concurrent Add-Wins convergence
+        let mut s1 = ORSet::new();
+        s1.add(1, String::from("MODEL_A"));
+        let mut s2 = s1.clone();
+
+        // Node 1 removes MODEL_A while Node 2 concurrently re-adds MODEL_A
+        s1.remove(&String::from("MODEL_A"));
+        s2.add(2, String::from("MODEL_A"));
+
+        let mut m12 = s1.clone();
+        m12.merge(&s2);
+        let mut m21 = s2.clone();
+        m21.merge(&s1);
+        assert_eq!(m12.iter_elements(), m21.iter_elements());
+        assert!(m12.contains(&String::from("MODEL_A"))); // Add-Wins!
+
+        // 3. LWWMap convergence with tombstones
+        let mut lm1 = LWWMap::new();
+        let mut lm2 = LWWMap::new();
+        lm1.insert(
+            "endpoint",
+            "https://v1.example",
+            HlcTimestamp {
+                wall_ms: 100,
+                logical: 0,
+                node_id: 1,
+            },
+        );
+        lm2.remove(
+            "endpoint",
+            HlcTimestamp {
+                wall_ms: 105,
+                logical: 0,
+                node_id: 2,
+            },
+        );
+        lm1.merge(&lm2);
+        assert_eq!(lm1.get(&"endpoint"), None);
+    }
+}
